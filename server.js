@@ -39,6 +39,7 @@ const {
   planBatches: planTranslationBatches,
   createLimiter: createTranslationLimiter,
   batchTimeoutMs: translationBatchTimeoutMs,
+  splitBatch: splitTranslationBatch,
   retryDelayMs: translationRetryDelayMs,
   progress: translationProgress
 } = require('./lib/translation-jobs');
@@ -103,8 +104,11 @@ const requireAdmin = createAdminGuard(MODERATION_ADMIN_TOKEN);
 const TRANSLATION_CONCURRENCY = Math.max(1, Math.min(3, Number(process.env.TRANSLATION_CONCURRENCY) || 2));
 const TRANSLATION_BATCH_RETRIES = 3;
 // Batches of one job run in parallel; the limiter caps provider requests across all jobs.
-const TRANSLATION_BATCH_PARALLEL = Math.max(1, Math.min(8, Number(process.env.TRANSLATION_BATCH_PARALLEL) || 5));
-const translationProviderLimit = createTranslationLimiter(Math.max(1, Math.min(16, Number(process.env.TRANSLATION_PROVIDER_CONCURRENCY) || 8)));
+const TRANSLATION_BATCH_PARALLEL = Math.max(1, Math.min(8, Number(process.env.TRANSLATION_BATCH_PARALLEL) || 8));
+const translationProviderLimit = createTranslationLimiter(Math.max(1, Math.min(16, Number(process.env.TRANSLATION_PROVIDER_CONCURRENCY) || 10)));
+const TRANSLATION_BATCH_SEGMENTS = Math.max(1, Math.min(10, Number(process.env.TRANSLATION_BATCH_SEGMENTS) || 4));
+const TRANSLATION_BATCH_CHARS = Math.max(200, Math.min(3000, Number(process.env.TRANSLATION_BATCH_CHARS) || 800));
+const TRANSLATION_TIMEOUT_BASE_MS = Math.max(5000, Math.min(60000, Number(process.env.TRANSLATION_TIMEOUT_BASE_MS) || 20000));
 const translationQueue = [];
 const translationQueued = new Set();
 const translationRunning = new Set();
@@ -1091,11 +1095,23 @@ function healDbWriteability() {
   try { db.run('PRAGMA query_only = OFF'); } catch {}
 }
 
+// Each write opens its own connection, so parallel writers fight over the file lock and can starve.
+// Run this process's writes one after another; the writes are short, so the queue stays short too.
+let dbWriteChain = Promise.resolve();
 function runDbWrite(sql, params = []) {
+  const run = () => runDbWriteNow(sql, params);
+  const result = dbWriteChain.then(run, run);
+  dbWriteChain = result.catch(() => {});
+  return result;
+}
+
+function runDbWriteNow(sql, params = []) {
   return new Promise((resolve, reject) => {
     const writer = new sqlite3.Database(dbPath, sqlite3.OPEN_READWRITE | sqlite3.OPEN_CREATE, (openErr) => {
       if (openErr) return reject(openErr);
 
+      // Parallel translation batches write at the same time; wait for the lock instead of failing at once.
+      writer.configure('busyTimeout', 10000);
       writer.run('PRAGMA query_only = OFF');
       writer.run(sql, params, function(err) {
         if (!err) {
@@ -1201,38 +1217,77 @@ function isUsableCachedTranslation(value) {
   return !/(?:^|[\s"'])(?:task|targetLang|parts|translations|翻译数组|目标语言|部分)(?:\s*["']?\s*:)/i.test(text);
 }
 
-// Translates one batch and stores it with a single write. Returns null on success, or the attempt count on failure.
-async function runTranslationBatch(jobId, job, batch) {
+// A paid-for translation must not be thrown away because the database was briefly locked.
+async function runDbWriteRetrying(sql, params, tries = 5) {
+  for (let attempt = 1; ; attempt += 1) {
+    try { return await runDbWrite(sql, params); } catch (error) {
+      if (attempt >= tries || !/SQLITE_BUSY|SQLITE_LOCKED/.test(String(error?.message || error?.code))) throw error;
+      await new Promise(resolve => setTimeout(resolve, 300 * attempt));
+    }
+  }
+}
+
+// Translates one unit {segments, attempts} and stores it with a single write.
+// Returns the units to retry (halves of a failed batch), or [] when the unit is done or out of attempts.
+async function runTranslationBatch(jobId, job, unit) {
+  const batch = unit.segments;
+  const indexes = batch.map(segment => segment.segment_index);
+  const marks = indexes.map(() => '?').join(',');
   const startedAt = Date.now();
   const chars = batch.reduce((sum, segment) => sum + Array.from(segment.source_text || '').length, 0);
   try {
-    const attempt = Math.max(...batch.map(segment => Number(segment.attempts) || 0));
-    const result = await translateWithSiliconFlow(batch.map(segment => segment.source_text), job.target_lang, attempt, { timeoutMs: translationBatchTimeoutMs(chars) });
+    await runDbWriteRetrying(`UPDATE translation_segments SET status='running', updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND segment_index IN (${marks})`, [jobId, ...indexes]);
+    const result = await translateWithSiliconFlow(batch.map(segment => segment.source_text), job.target_lang, unit.attempts, { timeoutMs: translationBatchTimeoutMs(chars, { baseMs: TRANSLATION_TIMEOUT_BASE_MS }) });
     const translated = batch.map((segment, index) => String(result.translations[index] || '').trim());
     if (translated.some(text => !text)) throw new TranslationFormatError();
     const cases = batch.map(() => 'WHEN ? THEN ?').join(' ');
     const params = batch.flatMap((segment, index) => [segment.segment_index, translated[index]]);
-    await runDbWrite(
-      `UPDATE translation_segments SET translated_text=CASE segment_index ${cases} END, status='completed', attempts=attempts+1, error_code=NULL, error_message=NULL, updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND segment_index IN (${batch.map(() => '?').join(',')})`,
-      [...params, jobId, ...batch.map(segment => segment.segment_index)]
+    await runDbWriteRetrying(
+      `UPDATE translation_segments SET translated_text=CASE segment_index ${cases} END, status='completed', attempts=attempts+1, error_code=NULL, error_message=NULL, updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND segment_index IN (${marks})`,
+      [...params, jobId, ...indexes]
     );
     if (result.sourceLang && result.sourceLang !== 'auto') {
       await runDbWrite(`UPDATE translation_jobs SET source_lang=?, last_error=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?`, [result.sourceLang, jobId]);
     }
     console.log(`翻译批次完成 job=${jobId} 段数=${batch.length} 字符=${chars} 耗时=${Date.now() - startedAt}ms`);
-    return null;
+    return [];
   } catch (error) {
     const response = translationErrorResponse(error);
-    const attempts = Math.max(...batch.map(segment => Number(segment.attempts) || 0)) + 1;
+    const attempts = unit.attempts + 1;
+    const code = error?.code || error?.providerCode || 'TRANSLATION_ERROR';
     const exhausted = attempts >= TRANSLATION_BATCH_RETRIES || [401, 402, 403].includes(error?.providerStatus) || (!SILICONFLOW_API_KEY);
-    console.warn(`翻译批次失败 job=${jobId} 段数=${batch.length} 字符=${chars} 耗时=${Date.now() - startedAt}ms 原因=${error?.code || error?.providerCode || error?.message}`);
+    console.warn(`翻译批次失败 job=${jobId} 段数=${batch.length} 字符=${chars} 耗时=${Date.now() - startedAt}ms 原因=${code}${exhausted ? ' 不再重试' : ''}`);
     await runDbWrite(
-      `UPDATE translation_segments SET status=?, attempts=attempts+1, error_code=?, error_message=?, updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND segment_index IN (${batch.map(() => '?').join(',')})`,
-      [exhausted ? 'failed' : 'retry', error?.code || error?.providerCode || 'TRANSLATION_ERROR', response.message, jobId, ...batch.map(segment => segment.segment_index)]
+      `UPDATE translation_segments SET status=?, attempts=attempts+1, error_code=?, error_message=?, updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND segment_index IN (${marks})`,
+      [exhausted ? 'failed' : 'retry', code, response.message, jobId, ...indexes]
     );
     await runDbWrite(`UPDATE translation_jobs SET last_error=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`, [response.message, jobId]);
-    return exhausted ? null : attempts;
+    if (exhausted) return [];
+    // Timeouts and bad formats retry at once; other provider errors (rate limits, 5xx) back off first.
+    if (code !== 'TIMEOUT' && code !== 'TRANSLATION_FORMAT') await new Promise(resolve => setTimeout(resolve, translationRetryDelayMs(attempts)));
+    return splitTranslationBatch(batch).map(segments => ({ segments, attempts }));
   }
+}
+
+// Runs the units of one job through a worker pool: a finished batch immediately frees its slot for the next one.
+async function runTranslationUnits(jobId, job, units) {
+  const queue = [...units];
+  let inFlight = 0;
+  await new Promise(resolve => {
+    const pump = () => {
+      while (inFlight < TRANSLATION_BATCH_PARALLEL && queue.length) {
+        const unit = queue.shift();
+        inFlight += 1;
+        translationProviderLimit(() => runTranslationBatch(jobId, job, unit))
+          .then(retries => { queue.push(...retries); })
+          .catch(error => console.error(`翻译批次异常 (${jobId}):`, error.message))
+          .then(() => persistTranslationJobCounts(jobId).catch(() => {}))
+          .finally(() => { inFlight -= 1; pump(); });
+      }
+      if (!inFlight && !queue.length) resolve();
+    };
+    pump();
+  });
 }
 
 async function processTranslationJob(jobId) {
@@ -1269,16 +1324,15 @@ async function processTranslationJob(jobId) {
     }
 
     const first = Number(current.completed_segments) === 0;
-    const batches = planTranslationBatches(pending, { first, count: TRANSLATION_BATCH_PARALLEL });
-    const allIndexes = batches.flat().map(segment => segment.segment_index);
-    await runDbWrite(
-      `UPDATE translation_segments SET status='running', updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND segment_index IN (${allIndexes.map(() => '?').join(',')})`,
-      [jobId, ...allIndexes]
-    );
-    const outcomes = await Promise.all(batches.map(batch => translationProviderLimit(() => runTranslationBatch(jobId, current, batch))));
-    const failedAttempts = outcomes.filter(Boolean);
-    if (failedAttempts.length) await new Promise(resolve => setTimeout(resolve, translationRetryDelayMs(Math.max(...failedAttempts))));
+    const units = planTranslationBatches(pending, { first, count: Infinity, maxSegments: TRANSLATION_BATCH_SEGMENTS, maxChars: TRANSLATION_BATCH_CHARS })
+      .map(segments => ({ segments, attempts: Math.max(...segments.map(segment => Number(segment.attempts) || 0)) }));
+    await runTranslationUnits(jobId, current, units);
     await persistTranslationJobCounts(jobId);
+    // A pass that leaves the same segments pending (for example the database kept refusing writes) must not spin forever.
+    const stillPending = await dbGet(`SELECT COUNT(*) AS n FROM translation_segments WHERE job_id=? AND status IN ('queued','retry')`, [jobId]);
+    if (Number(stillPending?.n) >= pending.length) {
+      await runDbWrite(`UPDATE translation_segments SET status='failed', error_code='TRANSLATION_STALLED', error_message='翻译任务未能推进' WHERE job_id=? AND status IN ('queued','retry')`, [jobId]);
+    }
   }
 }
 
