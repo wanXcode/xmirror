@@ -36,7 +36,10 @@ const {
   MAX_TRANSLATABLE_SEGMENTS,
   totalCharacters,
   jobKey: buildTranslationJobKey,
-  nextBatch: nextTranslationBatch,
+  planBatches: planTranslationBatches,
+  createLimiter: createTranslationLimiter,
+  batchTimeoutMs: translationBatchTimeoutMs,
+  retryDelayMs: translationRetryDelayMs,
   progress: translationProgress
 } = require('./lib/translation-jobs');
 const {
@@ -99,6 +102,9 @@ const MODERATION_ADMIN_TOKEN = process.env.MODERATION_ADMIN_TOKEN || '';
 const requireAdmin = createAdminGuard(MODERATION_ADMIN_TOKEN);
 const TRANSLATION_CONCURRENCY = Math.max(1, Math.min(3, Number(process.env.TRANSLATION_CONCURRENCY) || 2));
 const TRANSLATION_BATCH_RETRIES = 3;
+// Batches of one job run in parallel; the limiter caps provider requests across all jobs.
+const TRANSLATION_BATCH_PARALLEL = Math.max(1, Math.min(8, Number(process.env.TRANSLATION_BATCH_PARALLEL) || 5));
+const translationProviderLimit = createTranslationLimiter(Math.max(1, Math.min(16, Number(process.env.TRANSLATION_PROVIDER_CONCURRENCY) || 8)));
 const translationQueue = [];
 const translationQueued = new Set();
 const translationRunning = new Set();
@@ -596,7 +602,7 @@ function extractSummary(content) {
   return content.replace(/<[^>]+>/g, '').substring(0, 200);
 }
 
-async function translateWithSiliconFlow(parts, targetLang, attempt = null) {
+async function translateWithSiliconFlow(parts, targetLang, attempt = null, { timeoutMs } = {}) {
   if (!SILICONFLOW_API_KEY) throw new Error('未配置翻译API Key');
 
   const langName = SUPPORTED_LANGUAGES[targetLang] || targetLang;
@@ -624,7 +630,8 @@ async function translateWithSiliconFlow(parts, targetLang, attempt = null) {
     baseUrl: SILICONFLOW_BASE_URL,
     apiKey: SILICONFLOW_API_KEY,
     models: attempt === null ? models : [models[Math.min(attempt, models.length - 1)]],
-    body
+    body,
+    ...(timeoutMs ? { timeoutMs } : {})
   });
   const rawContent = json?.choices?.[0]?.message?.content;
   const text = typeof rawContent === 'string' ? rawContent : JSON.stringify(rawContent || {});
@@ -1194,6 +1201,40 @@ function isUsableCachedTranslation(value) {
   return !/(?:^|[\s"'])(?:task|targetLang|parts|translations|翻译数组|目标语言|部分)(?:\s*["']?\s*:)/i.test(text);
 }
 
+// Translates one batch and stores it with a single write. Returns null on success, or the attempt count on failure.
+async function runTranslationBatch(jobId, job, batch) {
+  const startedAt = Date.now();
+  const chars = batch.reduce((sum, segment) => sum + Array.from(segment.source_text || '').length, 0);
+  try {
+    const attempt = Math.max(...batch.map(segment => Number(segment.attempts) || 0));
+    const result = await translateWithSiliconFlow(batch.map(segment => segment.source_text), job.target_lang, attempt, { timeoutMs: translationBatchTimeoutMs(chars) });
+    const translated = batch.map((segment, index) => String(result.translations[index] || '').trim());
+    if (translated.some(text => !text)) throw new TranslationFormatError();
+    const cases = batch.map(() => 'WHEN ? THEN ?').join(' ');
+    const params = batch.flatMap((segment, index) => [segment.segment_index, translated[index]]);
+    await runDbWrite(
+      `UPDATE translation_segments SET translated_text=CASE segment_index ${cases} END, status='completed', attempts=attempts+1, error_code=NULL, error_message=NULL, updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND segment_index IN (${batch.map(() => '?').join(',')})`,
+      [...params, jobId, ...batch.map(segment => segment.segment_index)]
+    );
+    if (result.sourceLang && result.sourceLang !== 'auto') {
+      await runDbWrite(`UPDATE translation_jobs SET source_lang=?, last_error=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?`, [result.sourceLang, jobId]);
+    }
+    console.log(`翻译批次完成 job=${jobId} 段数=${batch.length} 字符=${chars} 耗时=${Date.now() - startedAt}ms`);
+    return null;
+  } catch (error) {
+    const response = translationErrorResponse(error);
+    const attempts = Math.max(...batch.map(segment => Number(segment.attempts) || 0)) + 1;
+    const exhausted = attempts >= TRANSLATION_BATCH_RETRIES || [401, 402, 403].includes(error?.providerStatus) || (!SILICONFLOW_API_KEY);
+    console.warn(`翻译批次失败 job=${jobId} 段数=${batch.length} 字符=${chars} 耗时=${Date.now() - startedAt}ms 原因=${error?.code || error?.providerCode || error?.message}`);
+    await runDbWrite(
+      `UPDATE translation_segments SET status=?, attempts=attempts+1, error_code=?, error_message=?, updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND segment_index IN (${batch.map(() => '?').join(',')})`,
+      [exhausted ? 'failed' : 'retry', error?.code || error?.providerCode || 'TRANSLATION_ERROR', response.message, jobId, ...batch.map(segment => segment.segment_index)]
+    );
+    await runDbWrite(`UPDATE translation_jobs SET last_error=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`, [response.message, jobId]);
+    return exhausted ? null : attempts;
+  }
+}
+
 async function processTranslationJob(jobId) {
   const leaseToken = crypto.randomUUID();
   const job = await dbGet('SELECT * FROM translation_jobs WHERE id=?', [jobId]);
@@ -1228,37 +1269,15 @@ async function processTranslationJob(jobId) {
     }
 
     const first = Number(current.completed_segments) === 0;
-    const batch = nextTranslationBatch(pending, { first });
-    const indexes = batch.map(segment => segment.segment_index);
+    const batches = planTranslationBatches(pending, { first, count: TRANSLATION_BATCH_PARALLEL });
+    const allIndexes = batches.flat().map(segment => segment.segment_index);
     await runDbWrite(
-      `UPDATE translation_segments SET status='running', updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND segment_index IN (${indexes.map(() => '?').join(',')})`,
-      [jobId, ...indexes]
+      `UPDATE translation_segments SET status='running', updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND segment_index IN (${allIndexes.map(() => '?').join(',')})`,
+      [jobId, ...allIndexes]
     );
-    try {
-      const result = await translateWithSiliconFlow(batch.map(segment => segment.source_text), current.target_lang, Math.max(...batch.map(segment => Number(segment.attempts) || 0)));
-      for (let index = 0; index < batch.length; index += 1) {
-        const translated = String(result.translations[index] || '').trim();
-        if (!translated) throw new TranslationFormatError();
-        await runDbWrite(
-          `UPDATE translation_segments SET translated_text=?, status='completed', attempts=attempts+1, error_code=NULL, error_message=NULL, updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND segment_index=?`,
-          [translated, jobId, batch[index].segment_index]
-        );
-      }
-      if (result.sourceLang && result.sourceLang !== 'auto') {
-        await runDbWrite(`UPDATE translation_jobs SET source_lang=?, last_error=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?`, [result.sourceLang, jobId]);
-      }
-    } catch (error) {
-      const response = translationErrorResponse(error);
-      for (const segment of batch) {
-        const attempts = Number(segment.attempts || 0) + 1;
-        const exhausted = attempts >= TRANSLATION_BATCH_RETRIES || [401, 402, 403].includes(error?.providerStatus) || (!SILICONFLOW_API_KEY);
-        await runDbWrite(
-          `UPDATE translation_segments SET status=?, attempts=?, error_code=?, error_message=?, updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND segment_index=?`,
-          [exhausted ? 'failed' : 'retry', attempts, error?.code || error?.providerCode || 'TRANSLATION_ERROR', response.message, jobId, segment.segment_index]
-        );
-      }
-      await runDbWrite(`UPDATE translation_jobs SET last_error=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`, [response.message, jobId]);
-    }
+    const outcomes = await Promise.all(batches.map(batch => translationProviderLimit(() => runTranslationBatch(jobId, current, batch))));
+    const failedAttempts = outcomes.filter(Boolean);
+    if (failedAttempts.length) await new Promise(resolve => setTimeout(resolve, translationRetryDelayMs(Math.max(...failedAttempts))));
     await persistTranslationJobCounts(jobId);
   }
 }
