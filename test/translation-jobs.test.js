@@ -62,9 +62,10 @@ test('limiter never runs more than max tasks at once', async () => {
 });
 
 test('timeout grows with batch size and retry delay backs off with a cap', () => {
-  assert.equal(batchTimeoutMs(0), 20000);
-  assert.equal(batchTimeoutMs(800), 28000);
-  assert.equal(batchTimeoutMs(100000), 40000);
+  assert.equal(batchTimeoutMs(0), 8000);
+  assert.equal(batchTimeoutMs(280), 10800);
+  assert.equal(batchTimeoutMs(800), 16000);
+  assert.equal(batchTimeoutMs(100000), 20000);
   assert.equal(batchTimeoutMs(800, { baseMs: 10000 }), 18000);
   assert.deepEqual([1, 2, 3, 9].map(retryDelayMs), [1000, 2000, 4000, 8000]);
 });

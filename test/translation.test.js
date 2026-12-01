@@ -141,3 +141,22 @@ test('rate limiter supports a custom message and code and blocks past the limit'
   assert.ok(Number(blocked.res.headers['Retry-After']) > 0);
   assert.equal(run('b').passed, true);
 });
+
+test('numbered replies are matched by id and keep the parts that are right', () => {
+  const { parseNumberedTranslations } = require('../lib/translation');
+  const reply = JSON.stringify({ sourceLang: 'en', translations: [
+    { id: 2, translation: 'B2' }, { id: 1, translation: 'A1' }, { id: 4, translation: '' }, { id: 9, translation: 'x' }, { id: 3, translation: '{"task": 1}' }
+  ] });
+  const { sourceLang, results } = parseNumberedTranslations(reply, 4);
+  assert.equal(sourceLang, 'en');
+  assert.deepEqual(results, ['A1', 'B2', null, null]);
+});
+
+test('numbered parser accepts fenced JSON, a plain string array of the right size, and rejects garbage', () => {
+  const { parseNumberedTranslations } = require('../lib/translation');
+  assert.deepEqual(parseNumberedTranslations('```json\n{"translations":[{"id":1,"translation":"a"}]}\n```', 1).results, ['a']);
+  assert.deepEqual(parseNumberedTranslations({ translations: ['a', 'b'] }, 2).results, ['a', 'b']);
+  assert.deepEqual(parseNumberedTranslations({ translations: ['a'] }, 2).results, [null, null]);
+  assert.deepEqual(parseNumberedTranslations('not json', 2).results, [null, null]);
+  assert.deepEqual(parseNumberedTranslations({ translations: [{ id: 1, translation: 'a' }, { id: 1, translation: 'dup' }] }, 1).results, ['a']);
+});
