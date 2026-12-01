@@ -27,6 +27,7 @@ const {
   extractTranslatableBlocks,
   sourceHash: translationSourceHash,
   translateInBatches,
+  parseNumberedTranslations,
   createRateLimiter,
   translationErrorResponse
 } = require('./lib/translation');
@@ -108,7 +109,7 @@ const TRANSLATION_BATCH_PARALLEL = Math.max(1, Math.min(8, Number(process.env.TR
 const translationProviderLimit = createTranslationLimiter(Math.max(1, Math.min(16, Number(process.env.TRANSLATION_PROVIDER_CONCURRENCY) || 10)));
 const TRANSLATION_BATCH_SEGMENTS = Math.max(1, Math.min(10, Number(process.env.TRANSLATION_BATCH_SEGMENTS) || 4));
 const TRANSLATION_BATCH_CHARS = Math.max(200, Math.min(3000, Number(process.env.TRANSLATION_BATCH_CHARS) || 800));
-const TRANSLATION_TIMEOUT_BASE_MS = Math.max(5000, Math.min(60000, Number(process.env.TRANSLATION_TIMEOUT_BASE_MS) || 20000));
+const TRANSLATION_TIMEOUT_BASE_MS = Math.max(5000, Math.min(60000, Number(process.env.TRANSLATION_TIMEOUT_BASE_MS) || 8000));
 const translationQueue = [];
 const translationQueued = new Set();
 const translationRunning = new Set();
@@ -1217,6 +1218,37 @@ function isUsableCachedTranslation(value) {
   return !/(?:^|[\s"'])(?:task|targetLang|parts|translations|翻译数组|目标语言|部分)(?:\s*["']?\s*:)/i.test(text);
 }
 
+// Numbered request for translation jobs: every part carries an id and the reply is matched back by id,
+// so a reply that misses or garbles a few parts still keeps the parts that are right.
+// Returns { sourceLang, results } where results[i] is the translation of parts[i], or null when it is missing or unusable.
+async function translateNumberedParts(parts, targetLang, attempt, { timeoutMs } = {}) {
+  if (!SILICONFLOW_API_KEY) throw new Error('未配置翻译API Key');
+  const langName = SUPPORTED_LANGUAGES[targetLang] || targetLang;
+  const body = {
+    temperature: 0.1,
+    response_format: { type: 'json_object' },
+    messages: [
+      {
+        role: 'system',
+        content: `你是翻译引擎。把输入的每个编号段落翻译为${langName}，保持语义准确。不要解释，不要合并、拆分、增删段落。只返回 JSON：{"translations":[{"id":编号,"translation":"译文"}]}，每个输入编号对应一项。`
+      },
+      { role: 'user', content: JSON.stringify({ targetLang, parts: parts.map((text, index) => ({ id: index + 1, text })) }) }
+    ]
+  };
+  const models = [...new Set([SILICONFLOW_MODEL, ...SILICONFLOW_FALLBACK_MODELS])];
+  const { json } = await createChatCompletion({
+    baseUrl: SILICONFLOW_BASE_URL,
+    apiKey: SILICONFLOW_API_KEY,
+    models: attempt === null ? models : [models[Math.min(attempt, models.length - 1)]],
+    body,
+    ...(timeoutMs ? { timeoutMs } : {})
+  });
+  const rawContent = json?.choices?.[0]?.message?.content;
+  const parsed = parseNumberedTranslations(rawContent, parts.length);
+  if (!parsed.results.some(Boolean)) throw new TranslationFormatError();
+  return parsed;
+}
+
 // A paid-for translation must not be thrown away because the database was briefly locked.
 async function runDbWriteRetrying(sql, params, tries = 5) {
   for (let attempt = 1; ; attempt += 1) {
@@ -1227,46 +1259,63 @@ async function runDbWriteRetrying(sql, params, tries = 5) {
   }
 }
 
-// Translates one unit {segments, attempts} and stores it with a single write.
-// Returns the units to retry (halves of a failed batch), or [] when the unit is done or out of attempts.
+// Translates one unit {segments, attempts} and stores what came back with a single write.
+// Returns the units to retry: the parts that failed, or halves of the batch when nothing usable came back.
 async function runTranslationBatch(jobId, job, unit) {
   const batch = unit.segments;
-  const indexes = batch.map(segment => segment.segment_index);
-  const marks = indexes.map(() => '?').join(',');
+  const indexesOf = list => list.map(segment => segment.segment_index);
   const startedAt = Date.now();
-  const chars = batch.reduce((sum, segment) => sum + Array.from(segment.source_text || '').length, 0);
-  try {
-    await runDbWriteRetrying(`UPDATE translation_segments SET status='running', updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND segment_index IN (${marks})`, [jobId, ...indexes]);
-    const result = await translateWithSiliconFlow(batch.map(segment => segment.source_text), job.target_lang, unit.attempts, { timeoutMs: translationBatchTimeoutMs(chars, { baseMs: TRANSLATION_TIMEOUT_BASE_MS }) });
-    const translated = batch.map((segment, index) => String(result.translations[index] || '').trim());
-    if (translated.some(text => !text)) throw new TranslationFormatError();
-    const cases = batch.map(() => 'WHEN ? THEN ?').join(' ');
-    const params = batch.flatMap((segment, index) => [segment.segment_index, translated[index]]);
-    await runDbWriteRetrying(
-      `UPDATE translation_segments SET translated_text=CASE segment_index ${cases} END, status='completed', attempts=attempts+1, error_code=NULL, error_message=NULL, updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND segment_index IN (${marks})`,
-      [...params, jobId, ...indexes]
-    );
-    if (result.sourceLang && result.sourceLang !== 'auto') {
-      await runDbWrite(`UPDATE translation_jobs SET source_lang=?, last_error=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?`, [result.sourceLang, jobId]);
-    }
-    console.log(`翻译批次完成 job=${jobId} 段数=${batch.length} 字符=${chars} 耗时=${Date.now() - startedAt}ms`);
-    return [];
-  } catch (error) {
+  const charsOf = list => list.reduce((sum, segment) => sum + Array.from(segment.source_text || '').length, 0);
+  const chars = charsOf(batch);
+  let done = 0;
+
+  const fail = async (error, failed) => {
     const response = translationErrorResponse(error);
     const attempts = unit.attempts + 1;
     const code = error?.code || error?.providerCode || 'TRANSLATION_ERROR';
     const exhausted = attempts >= TRANSLATION_BATCH_RETRIES || [401, 402, 403].includes(error?.providerStatus) || (!SILICONFLOW_API_KEY);
-    console.warn(`翻译批次失败 job=${jobId} 段数=${batch.length} 字符=${chars} 耗时=${Date.now() - startedAt}ms 原因=${code}${exhausted ? ' 不再重试' : ''}`);
+    console.warn(`翻译批次失败 job=${jobId} 段数=${batch.length} 字符=${chars} 已解析=${done}/${batch.length} 耗时=${Date.now() - startedAt}ms 原因=${code}${exhausted ? ' 不再重试' : ''}`);
     await runDbWrite(
-      `UPDATE translation_segments SET status=?, attempts=attempts+1, error_code=?, error_message=?, updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND segment_index IN (${marks})`,
-      [exhausted ? 'failed' : 'retry', code, response.message, jobId, ...indexes]
+      `UPDATE translation_segments SET status=?, attempts=attempts+1, error_code=?, error_message=?, updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND segment_index IN (${failed.map(() => '?').join(',')})`,
+      [exhausted ? 'failed' : 'retry', code, response.message, jobId, ...indexesOf(failed)]
     );
     await runDbWrite(`UPDATE translation_jobs SET last_error=?, updated_at=CURRENT_TIMESTAMP WHERE id=?`, [response.message, jobId]);
     if (exhausted) return [];
     // Timeouts and bad formats retry at once; other provider errors (rate limits, 5xx) back off first.
     if (code !== 'TIMEOUT' && code !== 'TRANSLATION_FORMAT') await new Promise(resolve => setTimeout(resolve, translationRetryDelayMs(attempts)));
-    return splitTranslationBatch(batch).map(segments => ({ segments, attempts }));
+    // Some parts were fine: retry only the missing ones. Nothing usable: retry as two halves.
+    const groups = done ? [failed] : splitTranslationBatch(failed);
+    return groups.map(segments => ({ segments, attempts }));
+  };
+
+  let result;
+  try {
+    await runDbWriteRetrying(`UPDATE translation_segments SET status='running', updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND segment_index IN (${batch.map(() => '?').join(',')})`, [jobId, ...indexesOf(batch)]);
+    result = await translateNumberedParts(batch.map(segment => segment.source_text), job.target_lang, unit.attempts, { timeoutMs: translationBatchTimeoutMs(chars, { baseMs: TRANSLATION_TIMEOUT_BASE_MS }) });
+  } catch (error) {
+    return fail(error, batch);
   }
+
+  const good = batch.filter((segment, index) => result.results[index]);
+  const missing = batch.filter((segment, index) => !result.results[index]);
+  done = good.length;
+  try {
+    const cases = good.map(() => 'WHEN ? THEN ?').join(' ');
+    const params = batch.flatMap((segment, index) => (result.results[index] ? [segment.segment_index, result.results[index]] : []));
+    await runDbWriteRetrying(
+      `UPDATE translation_segments SET translated_text=CASE segment_index ${cases} END, status='completed', attempts=attempts+1, error_code=NULL, error_message=NULL, updated_at=CURRENT_TIMESTAMP WHERE job_id=? AND segment_index IN (${good.map(() => '?').join(',')})`,
+      [...params, jobId, ...indexesOf(good)]
+    );
+    if (result.sourceLang && result.sourceLang !== 'auto') {
+      await runDbWrite(`UPDATE translation_jobs SET source_lang=?, last_error=NULL, updated_at=CURRENT_TIMESTAMP WHERE id=?`, [result.sourceLang, jobId]);
+    }
+  } catch (error) {
+    done = 0;
+    return fail(error, batch);
+  }
+  if (missing.length) return fail(new TranslationFormatError(), missing);
+  console.log(`翻译批次完成 job=${jobId} 段数=${batch.length} 字符=${chars} 耗时=${Date.now() - startedAt}ms`);
+  return [];
 }
 
 // Runs the units of one job through a worker pool: a finished batch immediately frees its slot for the next one.
