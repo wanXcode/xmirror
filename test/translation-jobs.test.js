@@ -10,6 +10,7 @@ const {
   createLimiter,
   batchTimeoutMs,
   retryDelayMs,
+  splitBatch,
   progress,
   jobKey
 } = require('../lib/translation-jobs');
@@ -22,8 +23,9 @@ test('translation jobs use stable identity and keep the strategy version explici
 test('batch planner prioritizes a small first batch and limits later batches', () => {
   const segments = Array.from({ length: 12 }, () => ({ text: 'x'.repeat(100) }));
   assert.equal(nextBatch(segments, { first: true }).length, 1);
-  assert.equal(nextBatch(segments, { first: false }).length, 8);
-  assert.equal(nextBatch(Array.from({ length: 12 }, () => ({ text: 'x'.repeat(400) })), { first: false }).length, 3);
+  assert.equal(nextBatch(segments, { first: false }).length, 4);
+  assert.equal(nextBatch(Array.from({ length: 12 }, () => ({ text: 'x'.repeat(300) })), { first: false }).length, 2);
+  assert.equal(nextBatch(segments, { first: false, maxSegments: 6, maxChars: 5000 }).length, 6);
   assert.equal(totalCharacters(segments), 1200);
 });
 
@@ -41,8 +43,9 @@ test('database segments respect the character budget', () => {
 test('planBatches splits pending segments into consecutive parallel batches with a small first batch', () => {
   const segments = Array.from({ length: 40 }, (_, i) => ({ text: 'x'.repeat(100), i }));
   const batches = planBatches(segments, { first: true, count: 3 });
-  assert.deepEqual(batches.map(b => b.length), [1, 8, 8]);
-  assert.equal(batches.flat().map(s => s.i).join(), Array.from({ length: 17 }, (_, i) => i).join());
+  assert.deepEqual(batches.map(b => b.length), [1, 4, 4]);
+  assert.equal(batches.flat().map(s => s.i).join(), Array.from({ length: 9 }, (_, i) => i).join());
+  assert.equal(planBatches(segments, { count: Infinity }).flat().length, 40);
   assert.deepEqual(planBatches([], { count: 3 }), []);
 });
 
@@ -59,8 +62,14 @@ test('limiter never runs more than max tasks at once', async () => {
 });
 
 test('timeout grows with batch size and retry delay backs off with a cap', () => {
-  assert.equal(batchTimeoutMs(0), 30000);
-  assert.equal(batchTimeoutMs(1500), 60000);
-  assert.equal(batchTimeoutMs(100000), 90000);
+  assert.equal(batchTimeoutMs(0), 20000);
+  assert.equal(batchTimeoutMs(800), 28000);
+  assert.equal(batchTimeoutMs(100000), 40000);
+  assert.equal(batchTimeoutMs(800, { baseMs: 10000 }), 18000);
   assert.deepEqual([1, 2, 3, 9].map(retryDelayMs), [1000, 2000, 4000, 8000]);
+});
+
+test('splitBatch halves a failed batch and keeps order', () => {
+  assert.deepEqual(splitBatch([1, 2, 3, 4, 5]), [[1, 2, 3], [4, 5]]);
+  assert.deepEqual(splitBatch([1]), [[1]]);
 });
