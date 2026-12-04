@@ -192,6 +192,26 @@ test('node proxy maps upstream failures to JSON errors', async () => {
   });
 });
 
+test('Worker forwards archive routes and the origin response unchanged', async t => {
+  const worker = (await import('../workers/download-proxy/index.js')).default;
+  for (const { path, method, status } of [
+    { path: '/dlNvH2', method: 'GET', status: 200 },
+    { path: '/dlNvH2?lang=zh', method: 'GET', status: 302 },
+    { path: `/dlZ0z0?u=${encodeURIComponent(MP4)}`, method: 'HEAD', status: 404 }
+  ]) {
+    const request = new Request(`https://xput.app${path}`, { method, headers: { Cookie: 'language=en' } });
+    const origin = new Response(null, { status, headers: status === 302 ? { Location: '/dlNvH2' } : {} });
+    const fetchOrigin = t.mock.method(globalThis, 'fetch', async () => origin);
+    const result = await worker.fetch(request, {
+      RATE_LIMITER: { limit: async () => assert.fail('archive requests must bypass the download rate limit') }
+    });
+    assert.equal(result, origin);
+    assert.equal(fetchOrigin.mock.callCount(), 1);
+    assert.deepEqual(fetchOrigin.mock.calls[0].arguments, [request, { redirect: 'manual' }]);
+    fetchOrigin.mock.restore();
+  }
+});
+
 test('Worker entry applies the same rules, rate limit and redirect policy', async () => {
   const worker = (await import('../workers/download-proxy/index.js')).default;
   const originalFetch = globalThis.fetch;

@@ -8,6 +8,9 @@ const respond = ({ status, headers, body }) => new Response(body, { status, head
 
 export default {
   async fetch(request, env) {
+    // The Cloudflare route needs a wildcard for query strings and also matches /dl-prefixed archive codes.
+    if (new URL(request.url).pathname !== '/dl') return fetch(request, { redirect: 'manual' });
+
     const parsed = parseDownloadRequest(request.url, request.method);
     if (!parsed.ok) return respond(parsed.response);
 
